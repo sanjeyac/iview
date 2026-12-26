@@ -1,3 +1,5 @@
+<p align="center"><img src="iview.png" width="128" alt="iview logo"></p>
+
 # iview
 
 A minimal image viewer in C and GTK 4, in the spirit of `feh`, with a thumbnail strip along the bottom, pan and zoom.
@@ -39,8 +41,15 @@ iview                # current directory
 | Actual size (100%)      | `1`                                |
 | Pan                     | drag, `h` `j` `k` `l`, `↑` `↓`     |
 | Toggle thumbnail strip  | `t`                                |
+| Grid view on / off      | `g`, or the dots button (top right) |
 | Fullscreen              | `f` `F11`                          |
 | Quit                    | `q` `Esc`                          |
+
+### Grid view
+
+Move the mouse to the top-right corner and a 3x3 dots button appears. Click it (or press `g`) to see every image of the folder at once.
+Hover a thumbnail to see its file name, scroll or pinch to zoom, drag to pan, and click a thumbnail to open it.
+`Esc`, `g` or `Enter` go back to the single image view. `+` `-` `0` and the arrow keys work here too.
 
 Zoom is centered on the mouse pointer. Clicking a thumbnail opens it, and the mouse wheel over the strip scrolls it horizontally.
 

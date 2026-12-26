@@ -65,8 +65,24 @@ struct _IvItem {
     char *path;
     GdkPaintable *thumb;
     gboolean requested;
+    guint idx;                /* posizione nell'elenco */
+    GdkTexture *big;          /* miniatura grande, solo per la griglia */
+    GCancellable *big_cancel;
+    gboolean big_req;
 };
 G_DEFINE_TYPE(IvItem, iv_item, G_TYPE_OBJECT)
+
+static GtkWidget *grid_widget;   /* da ridisegnare quando arriva una miniatura */
+
+static void item_drop_big(IvItem *it)
+{
+    if (it->big_cancel) {
+        g_cancellable_cancel(it->big_cancel);
+        g_clear_object(&it->big_cancel);
+    }
+    g_clear_object(&it->big);
+    it->big_req = FALSE;
+}
 
 static GParamSpec *prop_thumb;
 
@@ -81,6 +97,7 @@ static void iv_item_finalize(GObject *o)
     IvItem *it = IV_ITEM(o);
     g_free(it->path);
     g_clear_object(&it->thumb);
+    item_drop_big(it);
     G_OBJECT_CLASS(iv_item_parent_class)->finalize(o);
 }
 
@@ -104,8 +121,20 @@ static void thumb_done(GObject *src, GAsyncResult *res, gpointer data)
     if (tex) {
         it->thumb = GDK_PAINTABLE(tex);
         g_object_notify_by_pspec(G_OBJECT(it), prop_thumb);
+        if (grid_widget)
+            gtk_widget_queue_draw(grid_widget);
     }
     g_object_unref(it);
+}
+
+/* le miniature si decodificano solo quando servono (visibili) */
+static void item_request_thumb(IvItem *it)
+{
+    if (it->requested)
+        return;
+    it->requested = TRUE;
+    decode_async(it->path, THUMB_SIZE * 2, G_PRIORITY_LOW, NULL,
+                 thumb_done, g_object_ref(it));
 }
 
 /* ---------- area immagine con pan e zoom ---------- */
@@ -331,6 +360,440 @@ static void iv_view_init(IvView *v)
     gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(pinch));
 }
 
+/* ---------- griglia ---------- */
+
+#define CELL     160          /* lato della cella a zoom 1 */
+#define GAP      8
+#define PITCH    (CELL + GAP)
+#define GRID_MAX 4.0          /* zoom massimo: celle da 640 px */
+#define BIG_SIZE 640
+
+#define IV_TYPE_GRID (iv_grid_get_type())
+G_DECLARE_FINAL_TYPE(IvGrid, iv_grid, IV, GRID, GtkWidget)
+
+struct _IvGrid {
+    GtkWidget parent;
+    GtkSingleSelection *sel;
+    GPtrArray *bigs;          /* voci con miniatura grande (o richiesta) */
+    int cols, rows;
+    gboolean fit, dragging, inside;
+    double zoom, px, py;      /* come IvView: px, py = spostamento dal centro */
+    double mx, my;
+    double drag_x, drag_y, start_x, start_y;
+    double pinch_zoom;
+};
+G_DEFINE_TYPE(IvGrid, iv_grid, GTK_TYPE_WIDGET)
+
+static guint sig_activated;
+
+static void big_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+    (void)src;
+    IvItem *it = data;
+    GCancellable *c = g_task_get_cancellable(G_TASK(res));
+    GdkTexture *tex = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (tex && c == it->big_cancel && !g_cancellable_is_cancelled(c)) {
+        g_set_object(&it->big, tex);
+        if (grid_widget)
+            gtk_widget_queue_draw(grid_widget);
+    }
+    g_clear_object(&tex);
+    g_object_unref(it);
+}
+
+static void grid_size(IvGrid *g, double *cw, double *ch)
+{
+    *cw = g->cols * PITCH - GAP;
+    *ch = g->rows * PITCH - GAP;
+}
+
+static double grid_fit_scale(IvGrid *g)
+{
+    double cw, ch;
+    grid_size(g, &cw, &ch);
+    return MIN(MIN(gtk_widget_get_width(GTK_WIDGET(g)) / cw,
+                   gtk_widget_get_height(GTK_WIDGET(g)) / ch), 2.0);
+}
+
+static double grid_scale(IvGrid *g)
+{
+    return g->fit ? grid_fit_scale(g) : g->zoom;
+}
+
+/* sceglie le colonne in modo che tutte le immagini stiano nella finestra
+ * con le celle più grandi possibile */
+static void grid_relayout(IvGrid *g)
+{
+    guint n = g_list_model_get_n_items(G_LIST_MODEL(g->sel));
+    double W = gtk_widget_get_width(GTK_WIDGET(g));
+    double H = gtk_widget_get_height(GTK_WIDGET(g)), best = 0;
+    g->cols = g->rows = 1;
+    for (guint c = 1; c <= n; c++) {
+        guint r = (n + c - 1) / c;
+        double s = MIN(W / (c * PITCH - GAP), H / (r * PITCH - GAP));
+        if (s > best) {
+            best = s;
+            g->cols = c;
+            g->rows = r;
+        }
+    }
+}
+
+static void grid_clamp(IvGrid *g)
+{
+    double cw, ch, s = grid_scale(g);
+    grid_size(g, &cw, &ch);
+    double lx = MAX(0, (cw * s - gtk_widget_get_width(GTK_WIDGET(g))) / 2);
+    double ly = MAX(0, (ch * s - gtk_widget_get_height(GTK_WIDGET(g))) / 2);
+    g->px = CLAMP(g->px, -lx, lx);
+    g->py = CLAMP(g->py, -ly, ly);
+}
+
+static void grid_changed(IvGrid *g)
+{
+    grid_clamp(g);
+    gtk_widget_queue_draw(GTK_WIDGET(g));
+}
+
+static void grid_zoom_at(IvGrid *g, double z, double x, double y)
+{
+    double old = grid_scale(g), fit = grid_fit_scale(g);
+    z = CLAMP(z, fit, MAX(GRID_MAX, fit));
+    x -= gtk_widget_get_width(GTK_WIDGET(g)) / 2.0;
+    y -= gtk_widget_get_height(GTK_WIDGET(g)) / 2.0;
+    g->px = x - (x - g->px) * z / old;
+    g->py = y - (y - g->py) * z / old;
+    g->zoom = z;
+    g->fit = z <= fit * 1.0001;
+    if (g->fit)
+        g->px = g->py = 0;
+    grid_changed(g);
+}
+
+static void grid_zoom_by(IvGrid *g, double k)
+{
+    grid_zoom_at(g, grid_scale(g) * k, gtk_widget_get_width(GTK_WIDGET(g)) / 2.0,
+                 gtk_widget_get_height(GTK_WIDGET(g)) / 2.0);
+}
+
+static void grid_fit(IvGrid *g)
+{
+    g->fit = TRUE;
+    g->px = g->py = 0;
+    grid_changed(g);
+}
+
+static void grid_pan(IvGrid *g, double dx, double dy)
+{
+    if (g->fit)
+        return;   /* tutto è già visibile */
+    g->px += dx;
+    g->py += dy;
+    grid_changed(g);
+}
+
+static void item_drop_big(IvItem *it);
+
+static void grid_release(IvGrid *g)
+{
+    for (guint i = 0; i < g->bigs->len; i++)
+        item_drop_big(g->bigs->pdata[i]);
+    g_ptr_array_set_size(g->bigs, 0);
+}
+
+static void grid_enter(IvGrid *g)
+{
+    g->fit = TRUE;
+    g->px = g->py = 0;
+    grid_relayout(g);
+    gtk_widget_queue_draw(GTK_WIDGET(g));
+}
+
+static int grid_cell_at(IvGrid *g, double x, double y)
+{
+    double cw, ch, s = grid_scale(g);
+    grid_size(g, &cw, &ch);
+    double cx = (x - (gtk_widget_get_width(GTK_WIDGET(g)) - cw * s) / 2 - g->px) / s;
+    double cy = (y - (gtk_widget_get_height(GTK_WIDGET(g)) - ch * s) / 2 - g->py) / s;
+    if (cx < 0 || cy < 0 || fmod(cx, PITCH) > CELL || fmod(cy, PITCH) > CELL)
+        return -1;
+    int c = cx / PITCH, r = cy / PITCH;
+    if (c >= g->cols)
+        return -1;
+    guint idx = r * g->cols + c;
+    return idx < g_list_model_get_n_items(G_LIST_MODEL(g->sel)) ? (int)idx : -1;
+}
+
+static void draw_outline(GtkSnapshot *snap, double x, double y, double w, double h,
+                         const GdkRGBA *col, float bw)
+{
+    graphene_rect_t r = GRAPHENE_RECT_INIT(x, y, w, h);
+    GskRoundedRect rr;
+    gsk_rounded_rect_init_from_rect(&rr, &r, 0);
+    float widths[4] = {bw, bw, bw, bw};
+    GdkRGBA cols[4] = {*col, *col, *col, *col};
+    gtk_snapshot_append_border(snap, &rr, widths, cols);
+}
+
+static void grid_snapshot(GtkWidget *widget, GtkSnapshot *snap)
+{
+    IvGrid *g = IV_GRID(widget);
+    GListModel *model = G_LIST_MODEL(g->sel);
+    int W = gtk_widget_get_width(widget), H = gtk_widget_get_height(widget);
+    graphene_rect_t all = GRAPHENE_RECT_INIT(0, 0, W, H);
+    static const GdkRGBA bg = {0.067, 0.067, 0.067, 1}, ph = {0.16, 0.16, 0.16, 1},
+        accent = {0.32, 0.58, 0.89, 1}, white = {1, 1, 1, 1}, shade = {0, 0, 0, 0.85};
+    gtk_snapshot_append_color(snap, &bg, &all);
+
+    guint n = g_list_model_get_n_items(model);
+    if (!n)
+        return;
+
+    GtkNative *native = gtk_widget_get_native(widget);
+    double dev = native ? gdk_surface_get_scale(gtk_native_get_surface(native)) : 1;
+    double cw, ch, s = grid_scale(g), cs = CELL * s, pitch = PITCH * s;
+    grid_size(g, &cw, &ch);
+    double ox = (W - cw * s) / 2 + g->px, oy = (H - ch * s) / 2 + g->py;
+    int c0 = MAX(0, (int)floor(-ox / pitch)), c1 = MIN(g->cols - 1, (int)floor((W - ox) / pitch));
+    int r0 = MAX(0, (int)floor(-oy / pitch)), r1 = MIN(g->rows - 1, (int)floor((H - oy) / pitch));
+    gboolean want_big = cs * dev > CELL * 1.5;
+    guint selected = gtk_single_selection_get_selected(g->sel);
+    int hover = g->inside ? grid_cell_at(g, g->mx, g->my) : -1;
+
+    gtk_snapshot_push_clip(snap, &all);
+    for (int r = r0; r <= r1; r++) {
+        for (int c = c0; c <= c1; c++) {
+            guint idx = r * g->cols + c;
+            if (idx >= n)
+                break;
+            IvItem *it = g_list_model_get_item(model, idx);
+            double x = ox + c * pitch, y = oy + r * pitch;
+            graphene_rect_t cell = GRAPHENE_RECT_INIT(x, y, cs, cs);
+
+            item_request_thumb(it);
+            GdkTexture *tex = it->thumb ? GDK_TEXTURE(it->thumb) : NULL;
+            if (want_big) {
+                if (it->big) {
+                    tex = it->big;
+                } else if (!it->big_req) {
+                    it->big_req = TRUE;
+                    it->big_cancel = g_cancellable_new();
+                    g_ptr_array_add(g->bigs, g_object_ref(it));
+                    decode_async(it->path, BIG_SIZE, G_PRIORITY_DEFAULT,
+                                 it->big_cancel, big_done, g_object_ref(it));
+                }
+            }
+            if (!tex)
+                gtk_snapshot_append_color(snap, &ph, &cell);   /* in attesa */
+            else {
+                double tw = gdk_texture_get_width(tex), th = gdk_texture_get_height(tex);
+                double k = MIN(cs / tw, cs / th);
+                graphene_rect_t img = GRAPHENE_RECT_INIT(x + (cs - tw * k) / 2,
+                                                         y + (cs - th * k) / 2, tw * k, th * k);
+                gtk_snapshot_append_scaled_texture(snap, tex,
+                    k * dev < 1 ? GSK_SCALING_FILTER_TRILINEAR : GSK_SCALING_FILTER_LINEAR, &img);
+            }
+            if (idx == selected)
+                draw_outline(snap, x, y, cs, cs, &accent, 3);
+            if ((int)idx == hover)
+                draw_outline(snap, x, y, cs, cs, &white, 2);
+            g_object_unref(it);
+        }
+    }
+
+    /* le miniature grandi fuori dallo schermo (o a zoom basso) si liberano */
+    guint lo = r0 * g->cols, hi = (r1 + 1) * g->cols;
+    for (guint i = g->bigs->len; i-- > 0;) {
+        IvItem *it = g->bigs->pdata[i];
+        if (!want_big || it->idx < lo || it->idx >= hi) {
+            item_drop_big(it);
+            g_ptr_array_remove_index_fast(g->bigs, i);
+        }
+    }
+
+    /* nome del file sotto il cursore */
+    if (hover >= 0) {
+        IvItem *it = g_list_model_get_item(model, hover);
+        char *base = g_path_get_basename(it->path);
+        char *name = g_filename_display_name(base);
+        PangoLayout *lay = gtk_widget_create_pango_layout(widget, name);
+        pango_layout_set_width(lay, MAX(50, W - 30) * PANGO_SCALE);
+        pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_MIDDLE);
+        int tw, th;
+        pango_layout_get_pixel_size(lay, &tw, &th);
+        double pad = 6, bx = g->mx + 14, by = g->my + 18;
+        if (bx + tw + 2 * pad > W)
+            bx = W - tw - 2 * pad;
+        if (by + th + 2 * pad > H)
+            by = g->my - th - 2 * pad - 8;
+        graphene_rect_t box = GRAPHENE_RECT_INIT(bx, by, tw + 2 * pad, th + 2 * pad);
+        gtk_snapshot_append_color(snap, &shade, &box);
+        gtk_snapshot_save(snap);
+        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(bx + pad, by + pad));
+        gtk_snapshot_append_layout(snap, lay, &white);
+        gtk_snapshot_restore(snap);
+        g_object_unref(lay);
+        g_free(base);
+        g_free(name);
+        g_object_unref(it);
+    }
+    gtk_snapshot_pop(snap);
+}
+
+static void grid_size_allocate(GtkWidget *w, int width, int height, int baseline)
+{
+    (void)width; (void)height; (void)baseline;
+    IvGrid *g = IV_GRID(w);
+    if (g->fit)
+        grid_relayout(g);
+    grid_clamp(g);
+}
+
+static void grid_on_motion(GtkEventControllerMotion *c, double x, double y, IvGrid *g)
+{
+    (void)c;
+    g->mx = x;
+    g->my = y;
+    g->inside = TRUE;
+    gtk_widget_queue_draw(GTK_WIDGET(g));
+}
+
+static void grid_on_enter(GtkEventControllerMotion *c, double x, double y, IvGrid *g)
+{
+    grid_on_motion(c, x, y, g);
+}
+
+static void grid_on_leave(GtkEventControllerMotion *c, IvGrid *g)
+{
+    (void)c;
+    g->inside = FALSE;
+    gtk_widget_queue_draw(GTK_WIDGET(g));
+}
+
+static gboolean grid_on_wheel(GtkEventControllerScroll *c, double dx, double dy, IvGrid *g)
+{
+    (void)dx;
+    if (gtk_event_controller_scroll_get_unit(c) == GDK_SCROLL_UNIT_SURFACE)
+        dy /= 50;
+    grid_zoom_at(g, grid_scale(g) * pow(ZOOM_STEP, -dy), g->mx, g->my);
+    return TRUE;
+}
+
+static void grid_on_drag_begin(GtkGestureDrag *d, double x, double y, IvGrid *g)
+{
+    (void)d;
+    g->drag_x = g->px;
+    g->drag_y = g->py;
+    g->start_x = x;
+    g->start_y = y;
+    g->dragging = FALSE;
+}
+
+static void grid_on_drag_update(GtkGestureDrag *d, double dx, double dy, IvGrid *g)
+{
+    (void)d;
+    if (!g->dragging && hypot(dx, dy) < 5)
+        return;   /* sotto soglia è un clic, non un pan */
+    if (!g->dragging) {
+        g->dragging = TRUE;
+        if (g->fit) {
+            g->zoom = grid_scale(g);
+            g->fit = FALSE;
+        }
+        gtk_widget_set_cursor_from_name(GTK_WIDGET(g), "grabbing");
+    }
+    g->px = g->drag_x + dx;
+    g->py = g->drag_y + dy;
+    grid_changed(g);
+}
+
+static void grid_on_drag_end(GtkGestureDrag *d, double dx, double dy, IvGrid *g)
+{
+    (void)d; (void)dx; (void)dy;
+    if (!g->dragging) {
+        int idx = grid_cell_at(g, g->start_x, g->start_y);
+        if (idx >= 0)
+            g_signal_emit(g, sig_activated, 0, (guint)idx);
+    }
+    g->dragging = FALSE;
+    gtk_widget_set_cursor(GTK_WIDGET(g), NULL);
+}
+
+static void grid_on_pinch_begin(GtkGesture *gs, GdkEventSequence *s, IvGrid *g)
+{
+    (void)gs; (void)s;
+    g->pinch_zoom = grid_scale(g);
+}
+
+static void grid_on_pinch(GtkGestureZoom *gs, double scale, IvGrid *g)
+{
+    double x, y;
+    if (gtk_gesture_get_bounding_box_center(GTK_GESTURE(gs), &x, &y))
+        grid_zoom_at(g, g->pinch_zoom * scale, x, y);
+}
+
+static void grid_dispose(GObject *o)
+{
+    IvGrid *g = IV_GRID(o);
+    if (g->bigs) {
+        grid_release(g);
+        g_clear_pointer(&g->bigs, g_ptr_array_unref);
+    }
+    g_clear_object(&g->sel);
+    if (grid_widget == GTK_WIDGET(o))
+        grid_widget = NULL;
+    G_OBJECT_CLASS(iv_grid_parent_class)->dispose(o);
+}
+
+static void iv_grid_class_init(IvGridClass *k)
+{
+    G_OBJECT_CLASS(k)->dispose = grid_dispose;
+    GTK_WIDGET_CLASS(k)->snapshot = grid_snapshot;
+    GTK_WIDGET_CLASS(k)->size_allocate = grid_size_allocate;
+    sig_activated = g_signal_new("activated", IV_TYPE_GRID, G_SIGNAL_RUN_LAST, 0,
+                                 NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_UINT);
+}
+
+static void iv_grid_init(IvGrid *g)
+{
+    GtkWidget *w = GTK_WIDGET(g);
+    g->fit = TRUE;
+    g->cols = g->rows = 1;
+    g->bigs = g_ptr_array_new_with_free_func(g_object_unref);
+    grid_widget = w;
+
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "motion", G_CALLBACK(grid_on_motion), g);
+    g_signal_connect(motion, "enter", G_CALLBACK(grid_on_enter), g);
+    g_signal_connect(motion, "leave", G_CALLBACK(grid_on_leave), g);
+    gtk_widget_add_controller(w, motion);
+
+    GtkEventController *wheel =
+        gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+    g_signal_connect(wheel, "scroll", G_CALLBACK(grid_on_wheel), g);
+    gtk_widget_add_controller(w, wheel);
+
+    GtkGesture *drag = gtk_gesture_drag_new();
+    g_signal_connect(drag, "drag-begin", G_CALLBACK(grid_on_drag_begin), g);
+    g_signal_connect(drag, "drag-update", G_CALLBACK(grid_on_drag_update), g);
+    g_signal_connect(drag, "drag-end", G_CALLBACK(grid_on_drag_end), g);
+    gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(drag));
+
+    GtkGesture *pinch = gtk_gesture_zoom_new();
+    g_signal_connect(pinch, "begin", G_CALLBACK(grid_on_pinch_begin), g);
+    g_signal_connect(pinch, "scale-changed", G_CALLBACK(grid_on_pinch), g);
+    gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(pinch));
+}
+
+static GtkWidget *grid_new(GtkSingleSelection *sel)
+{
+    IvGrid *g = g_object_new(IV_TYPE_GRID, NULL);
+    g->sel = g_object_ref(sel);
+    gtk_widget_set_hexpand(GTK_WIDGET(g), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(g), TRUE);
+    return GTK_WIDGET(g);
+}
+
 /* ---------- elenco dei file ---------- */
 
 static gboolean is_image(const char *name)
@@ -385,7 +848,8 @@ static void list_dir(const char *dir, GPtrArray *out)
 typedef struct {
     GtkWindow *win;
     IvView *view;
-    GtkWidget *strip, *list, *message;
+    GtkWidget *strip, *list, *message, *overlay, *grid, *gridbtn;
+    gboolean strip_was_visible;
     GtkSingleSelection *sel;
     GCancellable *loading;
 } App;
@@ -397,6 +861,13 @@ static IvItem *current_item(App *a)
 
 static void update_title(App *a)
 {
+    if (gtk_widget_get_visible(a->grid)) {
+        char *t = g_strdup_printf("iview  -  %u immagini",
+                                  g_list_model_get_n_items(G_LIST_MODEL(a->sel)));
+        gtk_window_set_title(a->win, t);
+        g_free(t);
+        return;
+    }
     IvItem *it = current_item(a);
     if (!it)
         return;
@@ -460,6 +931,78 @@ static void step(App *a, int delta)
     gtk_single_selection_set_selected(a->sel, ((i + delta) % n + n) % n);
 }
 
+static void toggle_fullscreen(App *a)
+{
+    if (gtk_window_is_fullscreen(a->win))
+        gtk_window_unfullscreen(a->win);
+    else
+        gtk_window_fullscreen(a->win);
+}
+
+static void set_grid(App *a, gboolean on)
+{
+    if (on == gtk_widget_get_visible(a->grid))
+        return;
+    if (on) {
+        if (!g_list_model_get_n_items(G_LIST_MODEL(a->sel)))
+            return;
+        a->strip_was_visible = gtk_widget_get_visible(a->strip);
+        gtk_widget_set_visible(a->strip, FALSE);
+        grid_enter(IV_GRID(a->grid));
+        gtk_widget_set_visible(a->grid, TRUE);
+    } else {
+        grid_release(IV_GRID(a->grid));
+        gtk_widget_set_visible(a->grid, FALSE);
+        gtk_widget_set_visible(a->strip, a->strip_was_visible);
+        g_idle_add(scroll_to_current, a);
+    }
+    update_title(a);
+}
+
+static void on_grid_button(GtkButton *b, App *a)
+{
+    (void)b;
+    set_grid(a, !gtk_widget_get_visible(a->grid));
+}
+
+static void on_grid_activated(IvGrid *g, guint idx, App *a)
+{
+    (void)g;
+    gtk_single_selection_set_selected(a->sel, idx);
+    set_grid(a, FALSE);
+}
+
+/* i 9 pallini, disegnati a mano per non dipendere dal tema delle icone */
+static void dots_draw(GtkDrawingArea *da, cairo_t *cr, int w, int h, gpointer d)
+{
+    (void)da; (void)d;
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+    for (int i = -1; i <= 1; i++) {
+        for (int j = -1; j <= 1; j++) {
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, w / 2.0 + i * 7, h / 2.0 + j * 7, 2.2, 0, 2 * G_PI);
+        }
+    }
+    cairo_fill(cr);
+}
+
+/* il pulsante compare solo avvicinando il mouse all'angolo in alto a destra */
+static void on_overlay_motion(GtkEventControllerMotion *c, double x, double y, App *a)
+{
+    (void)c;
+    int w = gtk_widget_get_width(a->overlay);
+    if (x > w - 140 && y < 90)
+        gtk_widget_add_css_class(a->gridbtn, "show");
+    else
+        gtk_widget_remove_css_class(a->gridbtn, "show");
+}
+
+static void on_overlay_leave(GtkEventControllerMotion *c, App *a)
+{
+    (void)c;
+    gtk_widget_remove_css_class(a->gridbtn, "show");
+}
+
 static gboolean on_key(GtkEventControllerKey *c, guint key, guint code,
                        GdkModifierType mods, App *a)
 {
@@ -468,7 +1011,34 @@ static gboolean on_key(GtkEventControllerKey *c, guint key, guint code,
         return FALSE;
 
     guint n = g_list_model_get_n_items(G_LIST_MODEL(a->sel));
+
+    if (gtk_widget_get_visible(a->grid)) {
+        IvGrid *g = IV_GRID(a->grid);
+        switch (key) {
+        case GDK_KEY_plus: case GDK_KEY_equal: case GDK_KEY_KP_Add:
+            grid_zoom_by(g, ZOOM_STEP); break;
+        case GDK_KEY_minus: case GDK_KEY_KP_Subtract:
+            grid_zoom_by(g, 1 / ZOOM_STEP); break;
+        case GDK_KEY_0:
+            grid_fit(g); break;
+        case GDK_KEY_Left: case GDK_KEY_h:  grid_pan(g, PAN_STEP, 0); break;
+        case GDK_KEY_Right: case GDK_KEY_l: grid_pan(g, -PAN_STEP, 0); break;
+        case GDK_KEY_Up: case GDK_KEY_k:    grid_pan(g, 0, PAN_STEP); break;
+        case GDK_KEY_Down: case GDK_KEY_j:  grid_pan(g, 0, -PAN_STEP); break;
+        case GDK_KEY_g: case GDK_KEY_Escape: case GDK_KEY_Return: case GDK_KEY_KP_Enter:
+            set_grid(a, FALSE); break;
+        case GDK_KEY_f: case GDK_KEY_F11:
+            toggle_fullscreen(a); break;
+        case GDK_KEY_q:
+            gtk_window_close(a->win); break;
+        default: break;
+        }
+        return TRUE;
+    }
+
     switch (key) {
+    case GDK_KEY_g:
+        set_grid(a, TRUE); break;
     case GDK_KEY_Right: case GDK_KEY_space: case GDK_KEY_n:
         step(a, 1); break;
     case GDK_KEY_Left: case GDK_KEY_BackSpace: case GDK_KEY_p:
@@ -495,11 +1065,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint key, guint code,
         gtk_widget_set_visible(a->strip, !gtk_widget_get_visible(a->strip));
         break;
     case GDK_KEY_f: case GDK_KEY_F11:
-        if (gtk_window_is_fullscreen(a->win))
-            gtk_window_unfullscreen(a->win);
-        else
-            gtk_window_fullscreen(a->win);
-        break;
+        toggle_fullscreen(a); break;
     case GDK_KEY_q: case GDK_KEY_Escape:
         gtk_window_close(a->win); break;
     default:
@@ -535,11 +1101,7 @@ static void thumb_bind(GtkSignalListItemFactory *f, GtkListItem *li)
     g_free(base);
     g_free(name);
 
-    if (!it->requested) {   /* le miniature si decodificano solo se visibili */
-        it->requested = TRUE;
-        decode_async(it->path, THUMB_SIZE * 2, G_PRIORITY_LOW, NULL,
-                     thumb_done, g_object_ref(it));
-    }
+    item_request_thumb(it);
 }
 
 static void thumb_unbind(GtkSignalListItemFactory *f, GtkListItem *li)
@@ -567,7 +1129,12 @@ static void load_css(void)
     gtk_css_provider_load_from_string(css,
         "window, .strip, .strip listview { background: #111; color: #ccc; }"
         ".strip listview > row { padding: 3px; border: 2px solid transparent; }"
-        ".strip listview > row:selected { background: #333; border-color: #5294e2; }");
+        ".strip listview > row:selected { background: #333; border-color: #5294e2; }"
+        ".gridbtn { opacity: 0; transition: opacity 150ms; background: rgba(0,0,0,.6);"
+        "  background-image: none; border: none; box-shadow: none; border-radius: 8px;"
+        "  min-width: 0; min-height: 0; padding: 6px; }"
+        ".gridbtn.show { opacity: 1; }"
+        ".gridbtn:hover { background: rgba(82,148,226,.85); }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -583,6 +1150,7 @@ static void open_window(GtkApplication *gapp, GPtrArray *paths, const char *star
     for (guint i = 0; i < paths->len; i++) {
         IvItem *it = g_object_new(IV_TYPE_ITEM, NULL);
         it->path = g_strdup(paths->pdata[i]);
+        it->idx = i;
         if (g_strcmp0(it->path, start) == 0)
             selected = i;
         g_list_store_append(store, it);
@@ -605,9 +1173,37 @@ static void open_window(GtkApplication *gapp, GPtrArray *paths, const char *star
     gtk_widget_set_can_target(a->message, FALSE);
     gtk_widget_set_visible(a->message, paths->len == 0);
 
-    GtkWidget *overlay = gtk_overlay_new();
+    GtkWidget *overlay = a->overlay = gtk_overlay_new();
     gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(a->view));
+
+    a->grid = grid_new(a->sel);
+    gtk_widget_set_visible(a->grid, FALSE);
+    g_signal_connect(a->grid, "activated", G_CALLBACK(on_grid_activated), a);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), a->grid);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), a->message);
+
+    a->gridbtn = gtk_button_new();
+    GtkWidget *dots = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(dots), 22);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(dots), 22);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(dots), dots_draw, NULL, NULL);
+    gtk_button_set_child(GTK_BUTTON(a->gridbtn), dots);
+    gtk_widget_add_css_class(a->gridbtn, "gridbtn");
+    gtk_widget_set_halign(a->gridbtn, GTK_ALIGN_END);
+    gtk_widget_set_valign(a->gridbtn, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(a->gridbtn, 12);
+    gtk_widget_set_margin_end(a->gridbtn, 12);
+    gtk_widget_set_focusable(a->gridbtn, FALSE);
+    gtk_widget_set_focus_on_click(a->gridbtn, FALSE);
+    gtk_widget_set_tooltip_text(a->gridbtn, "Griglia (g)");
+    gtk_widget_set_visible(a->gridbtn, paths->len > 0);
+    g_signal_connect(a->gridbtn, "clicked", G_CALLBACK(on_grid_button), a);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), a->gridbtn);
+
+    GtkEventController *hover = gtk_event_controller_motion_new();
+    g_signal_connect(hover, "motion", G_CALLBACK(on_overlay_motion), a);
+    g_signal_connect(hover, "leave", G_CALLBACK(on_overlay_leave), a);
+    gtk_widget_add_controller(overlay, hover);
 
     GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
     g_signal_connect(factory, "setup", G_CALLBACK(thumb_setup), NULL);
@@ -691,6 +1287,7 @@ static void on_activate(GApplication *gapp)
 
 int main(int argc, char **argv)
 {
+    gtk_window_set_default_icon_name("iview");
     GtkApplication *app = gtk_application_new("local.iview",
         G_APPLICATION_HANDLES_OPEN | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);

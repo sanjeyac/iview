@@ -4,6 +4,6 @@ Name=iview
 Comment=Visualizzatore di immagini minimale
 Exec=iview %F
 Terminal=false
-NoDisplay=true
+Icon=iview
 Categories=Graphics;Viewer;
 MimeType=image/jpeg;image/png;image/gif;image/webp;image/bmp;image/tiff;image/svg+xml;image/avif;image/heif;image/jxl;
